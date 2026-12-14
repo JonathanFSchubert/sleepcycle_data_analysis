@@ -7,13 +7,23 @@ import csv
 import math
 import os
 from datetime import datetime, timedelta
+import datetime as dt
+
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import numpy as np
 import statsmodels.api as sm
 from scipy import stats
-import changepoint as chp
+
+import matplotlib.dates as mdates
+
+from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
+
+from changepoynt.algorithms.rulsif import RuLSIF
+from changepoynt.algorithms.esst import ESST
+from changepoynt.algorithms.bocpd import BOCPD
 
 # Optional fixed sleep goal parameters (set to None to optimize, or provide a specific value/range)
 # For bedtime/alarm: time string like "22:30" (fixed) or "22:00 - 23:00" (range) or seconds (0-86400)
@@ -56,12 +66,8 @@ HALF_LIFE_DAYS = (
 # default is ["Alarm_quality_prediction", "Alarm set"] ; set to [] for no control columns in correlation calculations
 CONTROL_COLUMNS = ["Alarm_quality_prediction", "Alarm set"]
 
-# changepoint parameter
-# expected average distance between changes
-# smaller -> more willing to detect frequent changes
-CHANGEPOINT_EXPECTED_RUN_LENGTH = 2
 
-
+# Input parsing and time conversion
 def yyyy_time_to_datetime(string):
     if string == "":
         return None
@@ -78,6 +84,21 @@ def seconds_since_midnight(dt):
     if dt is None:
         return None
     return dt.hour * 3600 + dt.minute * 60 + dt.second
+
+
+def format_seconds_to_24h_label(seconds):
+    seconds = int(seconds) % 86400
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def seconds_to_hours(values):
+    return [v / 3600.0 if v is not None else None for v in values]
+
+
+def seconds_to_minutes(values):
+    return [v / 60.0 if v is not None else None for v in values]
 
 
 def parse_time_to_seconds(time_input):
@@ -170,6 +191,7 @@ def parse_float(s):
     return float(s.replace(",", ".").rstrip("%"))
 
 
+# Row and statistical helpers
 def find_first_appearance_of_factor(rows, factor):
     for i, row in enumerate(rows):
         if factor in row["Notes"]:
@@ -300,23 +322,6 @@ def weighted_partial_correlation(rows, factor, result, control_columns):
     return float(r), float(p)
 
 
-def ensure_output_dir():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-
-def save_text(filename, content):
-    path = os.path.join(OUTPUT_DIR, filename)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return path
-
-
-def sanitize_filename(name):
-    safe = name.strip().lower().replace(" ", "_").replace("/", "_")
-    safe = safe.replace("\\", "_").replace(":", "_")
-    return safe
-
-
 def weighted_quantile(values, weights, quantiles):
     values = np.asarray(values, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -420,6 +425,7 @@ def kernel_smooth_curve_circular(
     )
 
 
+# Plotting and visualization helpers
 def plot_reliability_time_of_day(x, y, weights, xlabel, ylabel, title, bandwidth=None):
     x_arr, y_arr, w_arr = prepare_weighted_data(x, y, weights)
 
@@ -596,6 +602,16 @@ def circular_time_bandwidth(x_arr, period=86400):
     return circ_std
 
 
+def ensure_output_dir():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+def sanitize_filename(name):
+    safe = name.strip().lower().replace(" ", "_").replace("/", "_")
+    safe = safe.replace("\\", "_").replace(":", "_")
+    return safe
+
+
 def save_plot(title):
     filename = sanitize_filename(title)
     path = os.path.join(OUTPUT_DIR, f"{filename}.png")
@@ -640,21 +656,6 @@ def compute_expected_effects(
         results[factor] = rho * sigma_y / np.sqrt(p * (1.0 - p))
 
     return sorted(results.items(), key=lambda item: item[1][0], reverse=True)
-
-
-def format_seconds_to_24h_label(seconds):
-    seconds = int(seconds) % 86400
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    return f"{hours:02d}:{minutes:02d}"
-
-
-def seconds_to_hours(values):
-    return [v / 3600.0 if v is not None else None for v in values]
-
-
-def seconds_to_minutes(values):
-    return [v / 60.0 if v is not None else None for v in values]
 
 
 def configure_time_of_day_axis(ax):
@@ -1185,6 +1186,7 @@ def compute_best_sleep_goal(
     return candidates[: max(1, int(top_n))]
 
 
+# Load and prepare the source data
 def load_rows():
     rows = []
     with open(CSV_FILE, "r", encoding="utf-8-sig") as csvfile:
@@ -1430,6 +1432,7 @@ def load_rows():
     return rows
 
 
+# Build analysis plots
 def plot_all(rows):
     plots = []
 
@@ -1853,85 +1856,525 @@ def plot_all(rows):
 
 
 def plot_sleep_quality_change_points(rows):
+
+    # Configuration
+
+    MIN_OBSERVATIONS = 20
+    MAX_INTERPOLATION_GAP = 2
+
+    ESST_WINDOWS = [14, 30, 60]
+    RULSIF_WINDOWS = [3, 7, 14]
+
+    RULSIF_N_WINDOWS = 10
+    BOCPD_RUN_LENGTH = 30
+    TREND_WINDOW = 21
+
+    # Noise reduction
+    SCORE_SMOOTHING = 2
+    MIN_PEAK_PROMINENCE = 20
+    MIN_PEAK_DISTANCE = 14
+
+    CONSENSUS_TOLERANCE = 7
+    MIN_DETECTORS = 2
+
+    # Date axis: one labelled tick every 7 days
+    DATE_TICK_INTERVAL = 7
+
+    # Extract data: preserve original input interface
+
     data = [
         (row["Sleep date"], float(row["Sleep Quality"]))
         for row in rows
-        if row.get("Sleep date") is not None and row.get("Sleep Quality") is not None
+        if row.get("Sleep date") is not None
+        and row.get("Sleep Quality") is not None
+        and np.isfinite(float(row["Sleep Quality"]))
     ]
 
-    if len(data) < 20:
+    if len(data) < MIN_OBSERVATIONS:
         return None
 
     data.sort(key=lambda x: x[0])
 
-    dates = [x[0] for x in data]
-    values = np.asarray([x[1] for x in data], dtype=float)
+    # Aggregate multiple observations on the same date.
+    daily = {}
 
-    # Bayesian Online Change Point Detection
-    cpd = chp.Bocpd(
-        prior=chp.NormalGamma(),
-        lam=CHANGEPOINT_EXPECTED_RUN_LENGTH,
-    )
+    for date, value in data:
+        day = date.date() if isinstance(date, dt.datetime) else date
+        daily.setdefault(day, []).append(value)
 
-    history = np.zeros((len(values), len(values)))
+    daily = {date: float(np.mean(values)) for date, values in daily.items()}
 
-    for i, value in enumerate(values):
-        history[i, : i + 1] = cpd.step(value)
+    observed_dates = sorted(daily)
 
-    change_probabilities = np.asarray(
-        chp.infer_changepoints(
-            history,
-            sample_size=10000,
+    start_date = observed_dates[0]
+    end_date = observed_dates[-1]
+
+    dates = [
+        start_date + dt.timedelta(days=i)
+        for i in range((end_date - start_date).days + 1)
+    ]
+
+    daily_values = np.full(len(dates), np.nan)
+
+    date_to_index = {date: i for i, date in enumerate(dates)}
+
+    for date, value in daily.items():
+        daily_values[date_to_index[date]] = value
+
+    # Interpolate only gaps of at most two days
+
+    signal = daily_values.copy()
+
+    missing_indices = np.where(~np.isfinite(signal))[0]
+
+    if len(missing_indices):
+        groups = np.split(
+            missing_indices,
+            np.where(np.diff(missing_indices) != 1)[0] + 1,
         )
+
+        for group in groups:
+            if len(group) > MAX_INTERPOLATION_GAP:
+                continue
+
+            start = group[0] - 1
+            end = group[-1] + 1
+
+            if (
+                start >= 0
+                and end < len(signal)
+                and np.isfinite(signal[start])
+                and np.isfinite(signal[end])
+            ):
+                signal[group] = np.interp(
+                    group,
+                    [start, end],
+                    [signal[start], signal[end]],
+                )
+
+    # Split into continuous segments
+
+    valid_indices = np.where(np.isfinite(signal))[0]
+
+    if not len(valid_indices):
+        return None
+
+    groups = np.split(
+        valid_indices,
+        np.where(np.diff(valid_indices) != 1)[0] + 1,
     )
 
-    change_probabilities = np.clip(
-        change_probabilities,
-        0,
-        1,
-    )
+    segments = [group for group in groups if len(group) >= MIN_OBSERVATIONS]
 
-    fig, ax = plt.subplots(figsize=(FIG_SIZE, FIG_SIZE))
+    if not segments:
+        return None
 
-    # Sleep Quality
-    ax.plot(
-        dates,
-        values,
-        marker=".",
-        linewidth=1,
-        alpha=0.6,
-    )
+    # Initialize score arrays
 
-    ax.set_ylabel("Sleep Quality / Change-Point Probability (%)")
-    ax.set_title("Sleep Quality and Bayesian Change-Point Probability")
-    ax.grid(alpha=0.25)
+    detector_scores = {
+        "RuLSIF": np.full(len(signal), np.nan),
+        "ESST": np.full(len(signal), np.nan),
+        "BOCPD": np.full(len(signal), np.nan),
+        "Trend": np.full(len(signal), np.nan),
+    }
 
-    # Change probability
-    ax.plot(
-        dates,
-        change_probabilities * 100,
-        color="red",
-        linewidth=1.5,
-    )
+    rolling_mean = {window: np.full(len(signal), np.nan) for window in [7, 14, 30]}
 
-    for date, probability in zip(dates, change_probabilities):
-        if probability >= 0.1:
-            ax.annotate(
-                f"{date:%Y-%m-%d}\n{probability:.0%}",
-                (date, probability * 100),
-                xytext=(0, 5),
-                textcoords="offset points",
-                ha="center",
-                va="bottom",
-                fontsize=7,
+    rolling_std = {window: np.full(len(signal), np.nan) for window in [7, 14, 30]}
+
+    def insert_scores(target, indices, scores):
+        scores = np.asarray(scores, dtype=float).squeeze()
+
+        if scores.ndim != 1 or len(scores) == 0:
+            return
+
+        if len(scores) == len(indices):
+            target[indices] = scores
+        elif len(scores) < len(indices):
+            target[indices[-len(scores) :]] = scores
+        else:
+            print(
+                "Warning: Detector returned more scores than "
+                "there are observations. Scores were skipped."
             )
 
-    ax.set_xlabel("Sleep date")
-    ax.set_ylim(0, 100)
+    # Run change detectors
 
-    plt.tight_layout()
+    for indices in segments:
+        segment = signal[indices]
+        n = len(segment)
+
+        # RuLSIF: distribution changes
+        for window in RULSIF_WINDOWS:
+            if n < max(3 * window, 30):
+                continue
+
+            scale = max(float(np.std(segment)), 1.0)
+
+            x = np.arange(n)
+            signal_rulsif = segment + (np.sin(x * 1.618) * scale * 1e-4)
+
+            try:
+                detector = RuLSIF(
+                    window_length=window,
+                    n_windows=RULSIF_N_WINDOWS,
+                    alpha=0.01,
+                    symmetric=True,
+                    scoring_step=1,
+                    parallel=False,
+                )
+
+                scores = detector.transform(signal_rulsif)
+
+                insert_scores(
+                    detector_scores["RuLSIF"],
+                    indices,
+                    scores,
+                )
+
+            except Exception as exc:
+                print(f"Warning: RuLSIF failed: {exc}")
+
+        # ESST: temporal structure changes
+        for window in ESST_WINDOWS:
+            if n < 3 * window:
+                continue
+
+            try:
+                detector = ESST(
+                    window_length=window,
+                    rank=5,
+                    method="rsvd",
+                    scoring_step=1,
+                    scale=True,
+                    mitigate_offset=False,
+                )
+
+                scores = detector.transform(segment)
+
+                insert_scores(
+                    detector_scores["ESST"],
+                    indices,
+                    scores,
+                )
+
+            except Exception as exc:
+                print(f"Warning: ESST failed: {exc}")
+
+        # BOCPD: probabilistic changes
+        if n >= BOCPD_RUN_LENGTH:
+            try:
+                detector = BOCPD(
+                    run_length=BOCPD_RUN_LENGTH,
+                    change_length_threshold=3,
+                )
+
+                scores = detector.transform(segment)
+
+                insert_scores(
+                    detector_scores["BOCPD"],
+                    indices,
+                    scores,
+                )
+
+            except Exception as exc:
+                print(f"Warning: BOCPD failed: {exc}")
+
+        # Piecewise-linear trend changes
+        if n >= 2 * TREND_WINDOW:
+            trend = np.zeros(n)
+
+            for i in range(TREND_WINDOW, n - TREND_WINDOW):
+                before = segment[i - TREND_WINDOW : i]
+                after = segment[i : i + TREND_WINDOW]
+
+                x_before = np.arange(TREND_WINDOW)
+                x_after = np.arange(TREND_WINDOW)
+
+                combined = np.concatenate([before, after])
+                x_combined = np.arange(2 * TREND_WINDOW)
+
+                one_fit = np.polyfit(x_combined, combined, 1)
+
+                one_error = np.sum((combined - np.polyval(one_fit, x_combined)) ** 2)
+
+                fit_before = np.polyfit(x_before, before, 1)
+
+                fit_after = np.polyfit(x_after, after, 1)
+
+                two_error = np.sum(
+                    (before - np.polyval(fit_before, x_before)) ** 2
+                ) + np.sum((after - np.polyval(fit_after, x_after)) ** 2)
+
+                trend[i] = max(
+                    0.0,
+                    (one_error - two_error) / max(one_error, 1e-10),
+                )
+
+            detector_scores["Trend"][indices] = gaussian_filter1d(trend, sigma=2)
+
+        # Rolling statistics, calculated within each segment
+        for window in [7, 14, 30]:
+            half = window // 2
+
+            for local_i, global_i in enumerate(indices):
+                start = max(0, local_i - half)
+                end = min(n, local_i + half + 1)
+
+                local = segment[start:end]
+
+                if len(local) < 3:
+                    continue
+
+                rolling_mean[window][global_i] = np.mean(local)
+                rolling_std[window][global_i] = np.std(local)
+
+    # Normalize detector scores
+
+    normalized_scores = {}
+
+    for name, scores in detector_scores.items():
+        scores = np.asarray(scores, dtype=float)
+
+        if name == "BOCPD":
+            normalized_scores[name] = np.clip(scores, 0, 1) * 100
+            continue
+
+        positive = scores[np.isfinite(scores) & (scores > 0)]
+
+        if len(positive) == 0:
+            normalized_scores[name] = np.zeros(len(scores))
+            continue
+
+        scale = np.percentile(positive, 99)
+
+        if scale <= 0:
+            normalized_scores[name] = np.zeros(len(scores))
+        else:
+            normalized_scores[name] = np.clip(
+                scores / scale * 100,
+                0,
+                100,
+            )
+
+    # Find significant peaks
+
+    detections = []
+
+    for name, scores in normalized_scores.items():
+        for indices in segments:
+            segment_scores = scores[indices]
+
+            if not np.any(np.isfinite(segment_scores)):
+                continue
+
+            smoothed = gaussian_filter1d(
+                np.nan_to_num(segment_scores, nan=0.0),
+                sigma=SCORE_SMOOTHING,
+            )
+
+            peaks, properties = find_peaks(
+                smoothed,
+                prominence=MIN_PEAK_PROMINENCE,
+                distance=MIN_PEAK_DISTANCE,
+            )
+
+            for peak in peaks:
+                detections.append(
+                    {
+                        "index": int(indices[peak]),
+                        "detector": name,
+                        "score": float(smoothed[peak]),
+                    }
+                )
+
+    detections.sort(key=lambda item: item["index"])
+
+    # Group nearby detections and require consensus
+
+    groups = []
+
+    for detection in detections:
+        if (
+            not groups
+            or detection["index"] - groups[-1][-1]["index"] > CONSENSUS_TOLERANCE
+        ):
+            groups.append([detection])
+        else:
+            groups[-1].append(detection)
+
+    change_points = []
+
+    for group in groups:
+        detector_names = {item["detector"] for item in group}
+
+        if len(detector_names) < MIN_DETECTORS:
+            continue
+
+        strongest = max(
+            group,
+            key=lambda item: item["score"],
+        )
+
+        index = strongest["index"]
+
+        change_points.append(
+            {
+                "index": index,
+                "date": dates[index],
+                "detectors": sorted(detector_names),
+            }
+        )
+
+    # Plot: three subplots
+
+    BASE_ENTRIES = 700
+    BASE_WIDTH = FIG_SIZE * 1.5
+    BASE_HEIGHT = FIG_SIZE * 1.3
+
+    # make the figure wider if there are many dates, to avoid overlapping x-axis labels
+    figure_width = BASE_WIDTH * max(1, len(dates) / BASE_ENTRIES)
+
+    fig, axes = plt.subplots(
+        3,
+        1,
+        figsize=(figure_width, BASE_HEIGHT),
+        sharex=True,
+        gridspec_kw={"height_ratios": [2, 1.5, 1]},
+    )
+
+    ax_quality, ax_scores, ax_std = axes
+
+    # 1. Sleep quality
+    ax_quality.plot(
+        dates,
+        daily_values,
+        color="black",
+        marker=".",
+        markersize=3,
+        linewidth=1,
+        alpha=0.7,
+        label="Sleep quality",
+    )
+
+    for window in [7, 14, 30]:
+        ax_quality.plot(
+            dates,
+            rolling_mean[window],
+            linewidth=1.3,
+            label=f"{window}-day rolling mean",
+        )
+
+    for change in change_points:
+        date = change["date"]
+
+        ax_quality.axvline(
+            date,
+            color="red",
+            linestyle="--",
+            alpha=0.65,
+            linewidth=1,
+        )
+
+        ax_quality.annotate(
+            date.strftime("%Y-%m-%d"),
+            xy=(date, 0.98),
+            xycoords=("data", "axes fraction"),
+            xytext=(3, -3),
+            textcoords="offset points",
+            rotation=90,
+            fontsize=8,
+            color="red",
+            va="top",
+            ha="left",
+        )
+
+    ax_quality.set_title("Sleep quality and candidate change points")
+    ax_quality.set_ylabel("Sleep quality")
+    ax_quality.legend(loc="best", fontsize=8)
+    ax_quality.grid(alpha=0.2)
+
+    # 2. All change detector scores, including Trend
+    for name, scores in normalized_scores.items():
+        ax_scores.plot(
+            dates,
+            scores,
+            linewidth=1,
+            label=name,
+        )
+
+    ax_scores.set_title("Change detector scores (normalized)")
+    ax_scores.set_ylabel("Score (0-100)")
+    ax_scores.set_ylim(bottom=0)
+    ax_scores.legend(loc="upper right", ncol=2, fontsize=8)
+    ax_scores.grid(alpha=0.2)
+
+    # 3. Rolling variability
+    for window in [7, 14, 30]:
+        ax_std.plot(
+            dates,
+            rolling_std[window],
+            linewidth=1.2,
+            label=f"{window}-day rolling SD",
+        )
+
+    ax_std.set_title("Rolling variability")
+    ax_std.set_ylabel("Standard deviation")
+    ax_std.set_xlabel("Sleep date")
+    ax_std.legend(loc="best", fontsize=8)
+    ax_std.grid(alpha=0.2)
+
+    # Dense calendar date labels on every subplot
+
+    locator = mdates.DayLocator(interval=DATE_TICK_INTERVAL)
+
+    formatter = mdates.DateFormatter("%d %b %Y")
+
+    for ax in axes:
+        ax.xaxis.set_major_locator(locator)
+        ax.xaxis.set_major_formatter(formatter)
+
+        ax.tick_params(
+            axis="x",
+            labelrotation=60,
+            labelbottom=True,
+            labelsize=8,
+        )
+
+    fig.tight_layout()
+
+    # write change-point candidates to output.txt
+    change_point_lines = ["Sleep-quality change-point candidates:"]
+
+    if not change_points:
+        change_point_lines.append("No consensus change points found.")
+
+    for change in change_points:
+        line = f"{change['date']}: {', '.join(change['detectors'])}"
+        change_point_lines.append(line)
+
+    write_output(change_point_lines)
 
     return save_plot("Sleep Quality Change Points")
+
+
+# Write the text report
+def clear_output(filename="output.txt"):
+    ensure_output_dir()
+    path = os.path.join(OUTPUT_DIR, filename)
+    with open(path, "w", encoding="utf-8"):
+        pass
+    return path
+
+
+def write_output(lines, filename="output.txt"):
+    ensure_output_dir()
+    path = os.path.join(OUTPUT_DIR, filename)
+    with open(path, "a", encoding="utf-8") as file:
+        if file.tell():
+            file.write("\n")
+        file.write("\n".join(lines).strip("\n") + "\n")
+    return path
 
 
 def run_analysis_prints(rows):
@@ -2203,12 +2646,13 @@ def run_analysis_prints(rows):
                     f"   Predicted sleep quality: {best_constrained['predicted_quality']:.2f} %"
                 )
 
-    text_path = save_text("output.txt", "\n".join(lines) + "\n")
+    text_path = write_output(lines)
     print(f"Saved output to {text_path}")
 
 
 if __name__ == "__main__":
     ensure_output_dir()
+    clear_output()
     rows = load_rows()
     created = plot_all(rows)
     run_analysis_prints(rows)
