@@ -66,6 +66,8 @@ HALF_LIFE_DAYS = (
 # default is ["Alarm_quality_prediction", "Alarm set"] ; set to [] for no control columns in correlation calculations
 CONTROL_COLUMNS = ["Alarm_quality_prediction", "Alarm set"]
 
+# Window size for change-point classification (in days)
+WINDOW_DAYS_CLASSIFYY = 14
 
 # Input parsing and time conversion
 def yyyy_time_to_datetime(string):
@@ -2343,19 +2345,134 @@ def plot_sleep_quality_change_points(rows):
 
     fig.tight_layout()
 
-    # write change-point candidates to output.txt
-    change_point_lines = ["Sleep-quality change-point candidates:"]
+    # Write change-point candidates and classifications to output.txt
+    change_point_lines = [f"Sleep-quality change-point candidates (classification window: {WINDOW_DAYS_CLASSIFYY} days):"]
 
     if not change_points:
         change_point_lines.append("No consensus change points found.")
+    else:
+        candidate_dates = [change["date"] for change in change_points]
+        classification_results = classify_change_points(rows, candidate_dates)
 
-    for change in change_points:
-        line = f"{change['date']}: {', '.join(change['detectors'])}"
-        change_point_lines.append(line)
+        classifications_by_date = {
+            result["date"]: result for result in classification_results
+        }
+
+        for change in change_points:
+            date = change["date"]
+            detectors = ", ".join(change["detectors"])
+            result = classifications_by_date[date]
+
+            if result["classification"] == "Insufficient data":
+                classification_text = "Insufficient data"
+            else:
+                classification_text = (
+                    f"{result['classification']} "
+                    f"(Sleep quality: {result['quality_change']:+.2f}, "
+                    f"Variation: {result['variation_change']:+.2f})"
+                )
+
+            change_point_lines.append(
+                f"{date}: {classification_text} | Detectors: {detectors}"
+            )
 
     write_output(change_point_lines)
 
     return save_plot("Sleep Quality Change Points")
+
+
+def classify_change_points(
+    rows,
+    change_points,
+    window_days=WINDOW_DAYS_CLASSIFYY,
+    min_quality_change=1.0,
+    min_variation_change=1.0,
+):
+
+    data = []
+
+    for row in rows:
+        if row.get("Sleep date") is None or row.get("Sleep Quality") is None:
+            continue
+
+        date = row["Sleep date"]
+        if isinstance(date, str):
+            date = datetime.fromisoformat(date).date()
+        elif isinstance(date, datetime):
+            date = date.date()
+
+        quality = float(row["Sleep Quality"])
+
+        if np.isfinite(quality):
+            data.append((date, quality))
+
+    results = []
+
+    for change_point in change_points:
+        if isinstance(change_point, datetime):
+            change_point = change_point.date()
+
+        before = [
+            quality
+            for date, quality in data
+            if change_point - timedelta(days=window_days) <= date < change_point
+        ]
+
+        after = [
+            quality
+            for date, quality in data
+            if change_point <= date < change_point + timedelta(days=window_days)
+        ]
+
+        if len(before) < 5 or len(after) < 5:
+            results.append(
+                {
+                    "date": change_point,
+                    "classification": "Insufficient data",
+                }
+            )
+            continue
+
+        mean_before = np.mean(before)
+        mean_after = np.mean(after)
+
+        std_before = np.std(before, ddof=1)
+        std_after = np.std(after, ddof=1)
+
+        quality_change = mean_after - mean_before
+        variation_change = std_after - std_before
+
+        quality_better = quality_change > min_quality_change
+        quality_worse = quality_change < -min_quality_change
+
+        variation_better = variation_change < -min_variation_change
+        variation_worse = variation_change > min_variation_change
+
+        if quality_better and variation_better:
+            classification = "GOOD"
+        elif quality_worse and variation_worse:
+            classification = "BAD"
+        elif not (
+            quality_better or quality_worse or variation_better or variation_worse
+        ):
+            classification = "NEUTRAL"
+        else:
+            classification = "MIXED"
+
+        results.append(
+            {
+                "date": change_point,
+                "classification": classification,
+                "quality_before": mean_before,
+                "quality_after": mean_after,
+                "quality_change": quality_change,
+                "variation_before": std_before,
+                "variation_after": std_after,
+                "variation_change": variation_change,
+            }
+        )
+
+    return results
 
 
 # Write the text report
